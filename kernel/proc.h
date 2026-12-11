@@ -101,4 +101,15 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  // Measurement, valid under both policies.
+  uint t_creation;    // Tick when the process was created
+  uint t_termination; // Tick when the process entered kexit()
+
+  // MLFQ state. qnext/qprev link RUNNABLE processes in their ready queue.
+  int qlevel;  // Queue level: 0 (Q0), 1 (Q1), 2 (Q2)
+  int qused;   // Ticks consumed in the current level
+  int inqueue; // Non-zero while linked in a ready queue
+  struct proc *qnext;
+  struct proc *qprev;
 };

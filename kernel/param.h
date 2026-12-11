@@ -12,3 +12,14 @@
 #define FSSIZE      2000              // size of file system in blocks
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
+
+// MLFQ parameters, in timer ticks of CPU consumption.
+#define MLFQ_NLEVELS        3
+#define MLFQ_Q0_QUANTUM     5
+#define MLFQ_Q1_QUANTUM     10
+#define MLFQ_Q2_QUANTUM     15
+#define MLFQ_BOOST_INTERVAL 100
+
+#define MLFQ_QUANTUM(level)                                                    \
+  ((level) == 0 ? MLFQ_Q0_QUANTUM                                              \
+                : ((level) == 1 ? MLFQ_Q1_QUANTUM : MLFQ_Q2_QUANTUM))

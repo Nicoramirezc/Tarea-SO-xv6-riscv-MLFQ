@@ -100,9 +100,17 @@ void            userinit(void);
 int             kwait(uint64);
 void            wakeup(void*);
 void            yield(void);
+void            timer_tick(void);
 int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
+
+// trace.c
+char*           qname(int);
+void            trace_ev(struct proc*, char*, char*, char*, int, char*);
+void            trace_created(struct proc*, char*);
+void            trace_exit(struct proc*);
+void            trace_summary(struct proc*);
 
 // swtch.S
 void            swtch(struct context*, struct context*);
