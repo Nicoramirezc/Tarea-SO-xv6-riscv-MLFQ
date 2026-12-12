@@ -26,6 +26,148 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef SCHEDULER_MLFQ
+// Ready queues Q0, Q1, Q2. Only RUNNABLE processes are linked here.
+// With CPUS=1 all modifications run with interrupts disabled.
+static struct proc *mlfq_head[MLFQ_NLEVELS];
+static struct proc *mlfq_tail[MLFQ_NLEVELS];
+
+static void
+mlfq_push_tail(struct proc *p, int level)
+{
+  if (p->inqueue)
+    panic("mlfq_push_tail: already queued");
+  p->qlevel = level;
+  p->qnext = 0;
+  p->qprev = mlfq_tail[level];
+  if (mlfq_tail[level])
+    mlfq_tail[level]->qnext = p;
+  else
+    mlfq_head[level] = p;
+  mlfq_tail[level] = p;
+  p->inqueue = 1;
+}
+
+static void
+mlfq_push_front(struct proc *p, int level)
+{
+  if (p->inqueue)
+    panic("mlfq_push_front: already queued");
+  p->qlevel = level;
+  p->qprev = 0;
+  p->qnext = mlfq_head[level];
+  if (mlfq_head[level])
+    mlfq_head[level]->qprev = p;
+  else
+    mlfq_tail[level] = p;
+  mlfq_head[level] = p;
+  p->inqueue = 1;
+}
+
+static void
+mlfq_pop_head(int level)
+{
+  struct proc *p = mlfq_head[level];
+
+  if (p == 0)
+    panic("mlfq_pop_head: empty");
+  mlfq_head[level] = p->qnext;
+  if (mlfq_head[level])
+    mlfq_head[level]->qprev = 0;
+  else
+    mlfq_tail[level] = 0;
+  p->qnext = 0;
+  p->qprev = 0;
+  p->inqueue = 0;
+}
+
+// True if any ready queue has higher priority than level.
+static int
+mlfq_higher_ready(int level)
+{
+  for (int lvl = 0; lvl < level; lvl++)
+    if (mlfq_head[lvl] != 0)
+      return 1;
+  return 0;
+}
+
+// Rebuild Q0 with the ready processes of old Q0, Q1, Q2 (in that order),
+// followed by the running process if with_running is set. Blocked processes
+// are not in any queue and keep their state.
+static void
+mlfq_boost(int with_running, struct proc *running)
+{
+  struct proc *old[MLFQ_NLEVELS];
+  struct proc *newhead = 0;
+  struct proc *newtail = 0;
+
+  for (int lvl = 0; lvl < MLFQ_NLEVELS; lvl++) {
+    old[lvl] = mlfq_head[lvl];
+    mlfq_head[lvl] = 0;
+    mlfq_tail[lvl] = 0;
+  }
+
+  for (int lvl = 0; lvl < MLFQ_NLEVELS; lvl++) {
+    struct proc *q = old[lvl];
+    while (q != 0) {
+      struct proc *next = q->qnext;
+      int used = q->qused;
+
+      q->qlevel = 0;
+      q->qused = 0;
+      q->qnext = 0;
+      q->qprev = newtail;
+      if (newtail)
+        newtail->qnext = q;
+      else
+        newhead = q;
+      newtail = q;
+      q->inqueue = 1;
+      trace_ev(q, "BOOST", qname(lvl), "Q0", used, "BOOST");
+      q = next;
+    }
+  }
+
+  if (with_running && running != 0) {
+    int oldlvl = running->qlevel;
+    int used = running->qused;
+
+    running->qlevel = 0;
+    running->qused = 0;
+    running->qnext = 0;
+    running->qprev = newtail;
+    if (newtail)
+      newtail->qnext = running;
+    else
+      newhead = running;
+    newtail = running;
+    running->inqueue = 1;
+    trace_ev(running, "BOOST", qname(oldlvl), "Q0", used, "BOOST");
+  }
+
+  mlfq_head[0] = newhead;
+  mlfq_tail[0] = newtail;
+}
+
+// Pop the head of the highest-priority non-empty ready queue.
+// Returns with p->lock held, or 0 if no process is ready.
+static struct proc *
+mlfq_next(void)
+{
+  for (int lvl = 0; lvl < MLFQ_NLEVELS; lvl++) {
+    struct proc *p = mlfq_head[lvl];
+    if (p != 0) {
+      acquire(&p->lock);
+      if (p->state != RUNNABLE || !p->inqueue || p->qlevel != lvl)
+        panic("mlfq_next: bad queue head");
+      mlfq_pop_head(lvl);
+      return p;
+    }
+  }
+  return 0;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -124,6 +266,14 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->t_creation = 0;
+  p->t_termination = 0;
+  p->qlevel = 0;
+  p->qused = 0;
+  p->inqueue = 0;
+  p->qnext = 0;
+  p->qprev = 0;
+  p->name[0] = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -167,6 +317,13 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  p->t_creation = 0;
+  p->t_termination = 0;
+  p->qlevel = 0;
+  p->qused = 0;
+  p->inqueue = 0;
+  p->qnext = 0;
+  p->qprev = 0;
   p->state = UNUSED;
 }
 
@@ -225,7 +382,12 @@ userinit(void)
 
   p->cwd = namei("/");
 
+#ifdef SCHEDULER_MLFQ
+  mlfq_push_tail(p, 0);
+#endif
   p->state = RUNNABLE;
+  p->t_creation = ticks;
+  trace_created(p, "INIT");
 
   release(&p->lock);
 }
@@ -298,7 +460,15 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+#ifdef SCHEDULER_MLFQ
+  // A new child always starts at the tail of Q0 with consumption zero.
+  np->qlevel = 0;
+  np->qused = 0;
+  mlfq_push_tail(np, 0);
+#endif
   np->state = RUNNABLE;
+  np->t_creation = ticks;
+  trace_created(np, "FORK");
   release(&np->lock);
 
   return pid;
@@ -329,6 +499,11 @@ kexit(int status)
 
   if (p == initproc)
     panic("init exiting");
+
+  // Measurement point: entry to the exit path, before zombie state.
+  p->t_termination = ticks;
+  trace_exit(p);
+  trace_summary(p);
 
   // Close all open files.
   for (int fd = 0; fd < NOFILE; fd++) {
@@ -441,6 +616,22 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#ifdef SCHEDULER_MLFQ
+    p = mlfq_next();
+    if (p != 0) {
+      // p->lock is held by mlfq_next().
+      p->state = RUNNING;
+      c->proc = p;
+      trace_ev(p, "DISPATCH", qname(p->qlevel), "CPU", p->qused, "SCHED");
+      swtch(&c->context, &p->context);
+      mycpu()->intena = 0;
+      c->proc = 0;
+      release(&p->lock);
+    } else {
+      // nothing to run; stop running on this core until an interrupt.
+      asm volatile("wfi");
+    }
+#else
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
@@ -450,6 +641,7 @@ scheduler(void)
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+        trace_ev(p, "DISPATCH", "NA", "NA", -1, "SCHED");
         swtch(&c->context, &p->context);
 
         // Don't re-enable interrupts on release.
@@ -466,6 +658,7 @@ scheduler(void)
       // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+#endif
   }
 }
 
@@ -496,15 +689,93 @@ sched(void)
   mycpu()->intena = intena;
 }
 
+// Give up the CPU voluntarily; the process keeps its level and consumption
+// and returns to the tail of its queue.
+static void
+yield_reason(char *reason)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+#ifdef SCHEDULER_MLFQ
+  mlfq_push_tail(p, p->qlevel);
+  trace_ev(p, "YIELD", qname(p->qlevel), qname(p->qlevel), p->qused, reason);
+#else
+  trace_ev(p, "YIELD", "NA", "NA", -1, reason);
+#endif
+  p->state = RUNNABLE;
+  sched();
+  release(&p->lock);
+}
+
 // Give up the CPU for one scheduling round.
 void
 yield(void)
 {
+  yield_reason("YIELD");
+}
+
+// Called on every timer interrupt (from usertrap or kerneltrap).
+void
+timer_tick(void)
+{
   struct proc *p = myproc();
+
+#ifdef SCHEDULER_RR
+  // Preserve original RR: yield on every timer tick.
+  if (p != 0)
+    yield_reason("TIMER");
+#else
+  int boost_due = (ticks % MLFQ_BOOST_INTERVAL) == 0;
+  int need_yield = 0;
+
+  if (p == 0 || p->state != RUNNING) {
+    // Idle core: the boost still applies to ready processes.
+    if (boost_due)
+      mlfq_boost(0, 0);
+    return;
+  }
+
   acquire(&p->lock);
-  p->state = RUNNABLE;
-  sched();
+
+  // Count the tick first: only a RUNNING process consumes CPU.
+  p->qused++;
+
+  if (boost_due) {
+    // Global recovery: rebuild Q0, including the running process at the end.
+    // No demotion is applied on this same tick.
+    mlfq_boost(1, p);
+    need_yield = 1;
+  } else {
+    int level = p->qlevel;
+    int used = p->qused;
+
+    if (used >= MLFQ_QUANTUM(level)) {
+      if (level < MLFQ_NLEVELS - 1) {
+        p->qlevel = level + 1;
+        p->qused = 0;
+        mlfq_push_tail(p, level + 1);
+        trace_ev(p, "DEMOTE", qname(level), qname(level + 1), used, "QUANTUM");
+      } else {
+        p->qused = 0;
+        mlfq_push_tail(p, MLFQ_NLEVELS - 1);
+        trace_ev(p, "ROTATE", "Q2", "Q2", used, "QUANTUM");
+      }
+      need_yield = 1;
+    } else if (mlfq_higher_ready(level)) {
+      // A higher-priority process is ready: keep level and consumption,
+      // and place the displaced process at the front of its queue.
+      mlfq_push_front(p, level);
+      trace_ev(p, "PREEMPT", qname(level), qname(level), used, "PREEMPT");
+      need_yield = 1;
+    }
+  }
+
+  if (need_yield) {
+    p->state = RUNNABLE;
+    sched();
+  }
   release(&p->lock);
+#endif
 }
 
 // A fork child's very first scheduling by scheduler()
@@ -565,6 +836,11 @@ sleep(void)
 
   acquire(&p->lock);
   if (p->chan != 0) {
+#ifdef SCHEDULER_MLFQ
+    trace_ev(p, "SLEEP", qname(p->qlevel), "NONE", p->qused, "BLOCK");
+#else
+    trace_ev(p, "SLEEP", "NA", "NA", -1, "BLOCK");
+#endif
     p->state = SLEEPING;
     sched();
   }
@@ -585,9 +861,16 @@ wakeup(void *chan)
       p->chan = 0;
 
       // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
+      // go to sleep, also set it back to RUNNABLE.
       if (p->state == SLEEPING) {
+#ifdef SCHEDULER_MLFQ
+        mlfq_push_tail(p, p->qlevel);
         p->state = RUNNABLE;
+        trace_ev(p, "WAKEUP", "NONE", qname(p->qlevel), p->qused, "WAKEUP");
+#else
+        p->state = RUNNABLE;
+        trace_ev(p, "WAKEUP", "NA", "NA", -1, "WAKEUP");
+#endif
       }
     }
     release(&p->lock);
@@ -611,7 +894,14 @@ kkill(int pid)
       p->killed = 1;
       if (p->state == SLEEPING) {
         // Wake process from sleep().
+#ifdef SCHEDULER_MLFQ
+        mlfq_push_tail(p, p->qlevel);
         p->state = RUNNABLE;
+        trace_ev(p, "WAKEUP", "NONE", qname(p->qlevel), p->qused, "KILL");
+#else
+        p->state = RUNNABLE;
+        trace_ev(p, "WAKEUP", "NA", "NA", -1, "KILL");
+#endif
       }
       release(&p->lock);
       return 0;
