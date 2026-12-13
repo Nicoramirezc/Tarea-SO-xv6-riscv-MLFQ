@@ -28,7 +28,8 @@ OBJS = \
   $K/sysfile.o \
   $K/kernelvec.o \
   $K/plic.o \
-  $K/virtio_disk.o
+  $K/virtio_disk.o \
+  $K/trace.o
 
 # riscv64-unknown-elf- or riscv64-linux-gnu-
 # perhaps in /opt/riscv/bin
@@ -80,6 +81,26 @@ CFLAGS += -fno-builtin-memcpy -Wno-main
 CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+
+# Scheduler and trace selection (compile time).
+SCHEDULER ?= RR
+TRACE ?= 0
+
+ifeq ($(SCHEDULER),RR)
+CFLAGS += -DSCHEDULER_RR
+else ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DSCHEDULER_MLFQ
+else
+$(error Valor invalido para SCHEDULER='$(SCHEDULER)'. Use SCHEDULER=RR o SCHEDULER=MLFQ)
+endif
+
+ifeq ($(TRACE),1)
+CFLAGS += -DTRACE_ON=1
+else ifeq ($(TRACE),0)
+CFLAGS += -DTRACE_ON=0
+else
+$(error Valor invalido para TRACE='$(TRACE)'. Use TRACE=0 o TRACE=1)
+endif
 
 # Disable PIE when possible (for Ubuntu 16.10 toolchain)
 ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
@@ -151,6 +172,7 @@ UPROGS=\
 	$U/_logstress\
 	$U/_forphan\
 	$U/_dorphan\
+	$U/_mlfqtest\
 	$U/_sync\
 
 fs.img: mkfs/mkfs README $(UPROGS)
